@@ -3,6 +3,8 @@
 *.zip
 auracloud
 auracloud-*
+node_modules/
+dist/
 
 # Runtime vault data, SQLite databases, salts, and Tailscale node state
 .auracloud_data/

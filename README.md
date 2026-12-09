@@ -1,103 +1,100 @@
+# AuraCloud
 
-# AuraCloud: Zero-Knowledge Peer-to-Peer Private Media Backup System
+AuraCloud is a private media backup application. The Node.js, Express, and TypeScript application owns vault unlocking, cryptography, file processing, REST APIs, SQLite metadata, the replication pool, anti-entropy, and dashboard delivery. The Go program in `sidecar/main.go` is limited to Tailscale `tsnet` identity/state, peer status, and encrypted mesh transport. The browser dashboard is `web/index.html`.
 
-AuraCloud is a single-binary, zero-knowledge, peer-to-peer (P2P) private backup and replication engine written in Go. It eliminates central cloud storage providers, external VPN daemons, and heavy DHT/blockchain overhead by embedding a userspace WireGuard mesh (`tsnet`) directly alongside client-side `AES-256-GCM` authenticated encryption, deterministic `2 MiB` content-addressed chunking, and an atomic `SQLite` (WAL mode) state queue.
-
----
-
-## 1. Key Architectural Highlights
-
-* **Zero-Dependency Single Binary:** Compiles into a standalone native executable (`auracloud.exe` on Windows `amd64`, `auracloud` on macOS `arm64`/Linux) with an embedded web console (`web/`), requiring no external Tailscale daemon, root privileges, or third-party databases.
-* **Untrusted-Peer Zero-Knowledge Model:** Each node initializes an isolated vault using `Argon2id` key derivation and a 16-byte random recovery salt. Master encryption keys never leave the originating node; remote backup peers store and verify encrypted chunks via `SHA-256(ciphertext) == CID` without ever accessing plaintext files or metadata.
-* **Embedded Userspace WireGuard Mesh (`tsnet`):** Performs automatic NAT traversal across independent consumer ISPs and residential routers over encrypted WireGuard tunnels.
-* **Crash-Safe Atomic Manifest & Resumable Queue:** Uses `SQLite` in Write-Ahead Logging (`WAL`) mode to track file manifests, `2 MiB` chunk mappings, and a 3-worker parallel background replication queue (`pending_chunks`).
-
----
-
-## 2. System Architecture & Data Pipeline
-
-### End-to-End Ingestion & Replication Flow
+## Architecture
 
 ```text
-+-----------------------------------------------------------------------------------+
-|                        SENDER NODE (e.g., Windows 11 amd64)                       |
-|                                                                                   |
-|  [Web UI / REST API: POST /api/v1/files/upload]                                   |
-|         |                                                                         |
-|         v                                                                         |
-|  1. Chunker (pkg/chunker) ──────► Splits stream into fixed 2 MiB (2,097,152 B)     |
-|         |                                                                         |
-|         v                                                                         |
-|  2. Crypto Engine (pkg/crypto) ─► Argon2id Master Key -> AES-256-GCM + AAD        |
-|         |                         Computes SHA-256 Content ID (CID) on ciphertext  |
-|         v                                                                         |
-|  3. State & Storage (pkg/db, pkg/storage)                                         |
-|         ├──► Writes encrypted chunk blobs to .auracloud_data/chunks/<cid>         |
-|         └──► Atomically commits file manifest & pending_chunks in SQLite (WAL)    |
-|         |                                                                         |
-|         v                                                                         |
-|  4. Replication Workers (pkg/sync - 3 Concurrent Workers)                         |
-|         └──► Dispatches chunks & manifests over embedded Tailscale (tsnet)        |
-+-----------------------------------------------------------------------------------+
-                                          |
-                          Encrypted WireGuard Tunnel (NAT Traversal)
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-|                       RECEIVER PEER (e.g., macOS Darwin arm64)                    |
-|                                                                                   |
-|  5. Mesh Endpoints (pkg/api: POST /api/v1/chunks/receive & /api/v1/manifest/sync) |
-|         |                                                                         |
-|         v                                                                         |
-|  6. Zero-Knowledge Integrity Gate                                                 |
-|         ├──► Recomputes SHA-256(received_ciphertext) == CID                       |
-|         ├──► Persists verified opaque chunks & manifest in local SQLite (WAL)     |
-|         └──► Isolated Vault: Receiver has NO access to sender's Argon2id key      |
-+-----------------------------------------------------------------------------------+
+src/server.ts            Express REST API, vault lifecycle, upload/download, sync scheduling
+src/crypto.ts            Argon2id, 2 MiB chunk size, AES-256-GCM, SHA-256 content IDs
+src/manifest.ts          SQLite manifest, chunk mappings, device and replication metadata
+src/replication.ts       Shared three-worker pool and anti-entropy manifest reconciliation
+src/benchmark.ts         Configurable local and optional live-peer benchmark
+sidecar/main.go          tsnet node, localhost control API, mesh forwarding only
+sidecar/go.mod           Isolated Tailscale sidecar module
+web/index.html           Per-device dashboard, upload workflow, dark/light theme
+.auracloud_data/         Runtime chunks, manifest.db, recovery salt, tsnet identity
+```
 
-Cryptographic & Threat Model Design
-Key Derivation: Passphrase + 16-byte random hex salt processed via Argon2id to derive a 256-bit vault master key held strictly in volatile memory while unlocked.
+Uploads are split into fixed 2 MiB chunks. AuraCloud derives a 32-byte vault key from the passphrase and 16-byte recovery salt with Argon2id (64 MiB memory, 3 iterations, 4 lanes). Each chunk is encrypted with AES-256-GCM using a fresh 12-byte nonce and file/index AAD. The SHA-256 CID is calculated over ciphertext; disk records contain `[nonce][ciphertext + 16-byte authentication tag]`. Decryption validates the tag and fails closed on a wrong key or tampering.
 
-Authenticated Encryption: Each 2 MiB chunk is encrypted using AES-256-GCM with unique nonces and Additional Authenticated Data (AAD) binding chunk index and file context to prevent chunk-reordering or substitution attacks.
+`manifest.db` uses SQLite WAL mode, foreign keys, and a five-second busy timeout. It tracks files, ordered chunk mappings, device metadata, and durable per-peer queue state. Encrypted chunk delivery uses a shared bounded three-worker pool, with retryable queue entries. A 30-second anti-entropy pass and the dashboard's manual sync discover peer manifests, verify/fetch missing ciphertext chunks, and register complete metadata.
 
-Content-Addressed Integrity: Every encrypted chunk is indexed by CID = SHA-256(ciphertext), allowing untrusted storage peers to verify bit-level integrity on receipt and deduplicate identical blocks without decryption.
+## Setup and run
 
+Requirements: Node.js 20+, Go 1.26.5+, and a Tailscale account for mesh operation.
 
-Build & Run Instructions
-Prerequisites
-Go 1.22+
+Install and build the TypeScript application from the project root:
 
-A Tailscale account (for cross-network tsnet mesh mode; local mode works completely offline)
+```powershell
+npm install
+npm run typecheck
+npm run build
+npm test
+```
 
-Build Native Binaries
-Bash
-# Windows (amd64)
-go build -o auracloud.exe .
+Run both processes in separate terminals. Start the sidecar from its module directory:
 
-# macOS (Apple Silicon arm64)
-GOOS=darwin GOARCH=arm64 go build -o auracloud .
+```powershell
+Set-Location sidecar
+go run .
+```
 
-# Linux (amd64)
-GOOS=linux GOARCH=amd64 go build -o auracloud-linux .
+Then start Express from the project root:
 
-Launch & Initialize Vault
-Run ./auracloud (or .\auracloud.exe on Windows).
+```powershell
+npm run dev
+```
 
-Select 5 to start in Tailscale Mesh Mode (or Local Mode for single-node testing) and authenticate the printed Tailscale login URL on first boot.
+Open the dashboard at **http://127.0.0.1:8080**. The local Express listener defaults to `127.0.0.1:8080`; the sidecar control API is bound to `127.0.0.1:8765`; private tailnet transport listens on port `9000` and forwards to Express.
 
-Open http://127.0.0.1:8080 in your browser, enter a Vault Passphrase (leaving Recovery Salt blank on initial setup), and click Unlock Vault.
+## Configuration
 
-Save the generated 16-byte Recovery Salt displayed in the dashboard header alongside your passphrase.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `8080` | Express local listener and sidecar's local forwarding target |
+| `STORAGE_DIR` | `.auracloud_data` | Manifest database, chunk directory, and recovery salt |
+| `TAILSCALE_AUTHKEY` | empty | Optional tsnet pre-authentication key; otherwise use its login URL |
+| `TSNET_HOSTNAME` | `auracloud-node` | Tailnet device name; use a unique value per node |
+| `TSNET_DIR` | `.auracloud_data/tsnet` | Persistent tsnet identity directory; use a separate directory per node |
+| `TSNET_CONTROL_ADDR` | `127.0.0.1:8765` | Sidecar control listener; keep loopback-only |
+| `TSNET_CONTROL_URL` | `http://127.0.0.1:8765` | Control endpoint used by Express |
+| `TSNET_MESH_PORT` | `9000` | Private tailnet listener port |
+| `TSNET_EPHEMERAL` | `false` | Register this tailnet node as ephemeral when `true` |
 
-Team & Contributions
-Sparsh Mahajan — System Architecture, Core Go Engine, AES-256-GCM & Argon2id Cryptography, tsnet Mesh Networking, Cross-OS Benchmarking
+Store the recovery salt with the passphrase. The server keeps the derived key only in memory while unlocked; `POST /api/v1/vault/lock` clears it. Do not expose the local application or sidecar control port to other hosts.
 
-Shreya Singh — SQLite WAL Manifest Schema, File Reconstruction Pipeline, Security Verification
+## REST API
 
-Vanshika Shukla — Embedded Web Console UI, REST API Integration, Technical Documentation
-'@ | Set-Content -Path "README.md" -Encoding UTF8
+- Vault: `GET /api/v1/vault/status`, `POST /api/v1/vault/unlock`, `POST /api/v1/vault/lock`
+- Files: `GET /api/v1/files`, `POST /api/v1/files/upload`, `GET /api/v1/files/download/:id`, `DELETE /api/v1/files/delete/:id`
+- Node and sync: `GET /api/v1/node/status`, `GET /api/v1/sync/status`, `POST /api/v1/mesh/sync`
+- Peer transport: `POST /api/v1/chunks/receive`, `POST /api/v1/manifest/sync`, `GET /api/v1/mesh/manifest`, `GET /api/v1/mesh/chunks/:cid`
 
-git add .
-git commit -m "Add complete system architecture README, .gitignore, Go P2P engine, and 1GB benchmark results"
-git branch -M main
-git status
+## Benchmarks
+
+There were no benchmark tests in the cleaned source tree. The new script generates a temporary source fixture, then reports fixture generation separately from the measured local stages: chunk reads, AES-GCM plus SHA-256, encrypted disk writes, SQLite manifest registration, total local throughput, and local CID/GCM integrity verification. It streams one chunk at a time to keep memory use bounded. Default sizes are 10, 50, 100, 250, 500, and 1,024 MiB; sizes are configurable in MiB.
+
+Run a small local benchmark:
+
+```powershell
+npm run benchmark -- --sizes=10,50
+```
+
+Run the full default size list:
+
+```powershell
+npm run benchmark
+```
+
+For mesh transfer timing and remote read-back integrity checks, start both local processes and provide an online peer's Tailscale IPv4 address:
+
+```powershell
+npm run benchmark -- --sizes=10,50 --peer-ip=100.64.0.2
+```
+
+The peer option uploads a uniquely identified benchmark file and encrypted chunks, reads the chunks back to verify SHA-256 and AES-GCM, then deletes the temporary peer manifest/chunks. Transfer time includes chunk and manifest posts; transfer throughput uses plaintext payload MiB divided by that time, excluding HTTP and base64 overhead. Remote verification time is reported separately. Without a peer address, transfer columns report `NA` and `not-configured`. Fixture generation is excluded from local ingestion throughput; one Argon2id derivation is reported separately for each size.
+
+## Verification status
+
+TypeScript typechecking/build, unit tests for cryptography, chunk sizing, SQLite manifests, the worker bound, and anti-entropy, plus local API upload/download checks have been run. The transfer benchmark was also exercised against a local receiver through a mock sidecar control endpoint; this verifies the benchmark and peer HTTP flow, but does not measure WireGuard/Tailscale. Live multi-node Tailscale peer replication and a transfer benchmark across the tailnet have **not** been verified end-to-end; they require two authenticated nodes on the same tailnet.
